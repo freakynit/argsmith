@@ -1,0 +1,5 @@
+# Copyright 2026 Nitin Bansal
+# SPDX-License-Identifier: MIT
+
+# Take any options configured for Rattle's folder.
+try-import %workspace%/../rattle/user.bazelrc

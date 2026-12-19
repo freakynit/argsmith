@@ -1,0 +1,1090 @@
+// Copyright 2026 Nitin Bansal
+// SPDX-License-Identifier: MIT
+
+//! A small command-line argument parser.
+//!
+//! The parser is declarative: describe a [`Command`] with [`Arg`] values, then call
+//! [`Command::parse`] (or [`Command::parse_env`]).  It supports flags, options with values,
+//! positionals, repeated arguments, defaults, required arguments, short flag grouping,
+//! `--name=value` and `-nVALUE`, `--`, subcommands, and generated help/version text.
+
+#![dialect(Rust)]
+
+use std::env;
+use std::fmt;
+use std::str::FromStr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgKind {
+    Flag,
+    Option,
+    Positional,
+}
+
+/// One argument accepted by a [`Command`].
+///
+/// Start with [`Arg::flag`], [`Arg::option`] or [`Arg::positional`], then refine it with the
+/// chainable methods below.
+pub struct Arg {
+    name: String,
+    short: Option<char>,
+    long: Option<String>,
+    kind: ArgKind,
+    help: String,
+    value_name: String,
+    required: bool,
+    multiple: bool,
+    default: Option<String>,
+}
+
+impl Arg {
+    /// A boolean switch. Its long name defaults to `name`.
+    pub fn flag(name: &str) -> Arg {
+        Arg {
+            name: name.to_string(),
+            short: None,
+            long: Some(name.to_string()),
+            kind: ArgKind::Flag,
+            help: String::new(),
+            value_name: String::new(),
+            required: false,
+            multiple: false,
+            default: None,
+        }
+    }
+
+    /// An option that takes one value. Its long name defaults to `name`.
+    pub fn option(name: &str) -> Arg {
+        Arg {
+            name: name.to_string(),
+            short: None,
+            long: Some(name.to_string()),
+            kind: ArgKind::Option,
+            help: String::new(),
+            value_name: name.to_string(),
+            required: false,
+            multiple: false,
+            default: None,
+        }
+    }
+
+    /// A positional value. Positionals fill in declaration order.
+    pub fn positional(name: &str) -> Arg {
+        Arg {
+            name: name.to_string(),
+            short: None,
+            long: None,
+            kind: ArgKind::Positional,
+            help: String::new(),
+            value_name: name.to_string(),
+            required: false,
+            multiple: false,
+            default: None,
+        }
+    }
+
+    pub fn short(mut self, short: char) -> Arg {
+        self.short = Some(short);
+        self
+    }
+
+    pub fn long(mut self, long: &str) -> Arg {
+        self.long = Some(long.to_string());
+        self
+    }
+
+    pub fn help(mut self, help: &str) -> Arg {
+        self.help = help.to_string();
+        self
+    }
+
+    /// The placeholder shown in help, e.g. `<FILE>`.
+    pub fn value_name(mut self, value_name: &str) -> Arg {
+        self.value_name = value_name.to_string();
+        self
+    }
+
+    pub fn required(mut self) -> Arg {
+        self.required = true;
+        self
+    }
+
+    /// Allow the argument to be repeated; [`Matches::values`] keeps every value. For a
+    /// positional argument this must be the last positional.
+    pub fn multiple(mut self) -> Arg {
+        self.multiple = true;
+        self
+    }
+
+    /// Use this value when the option or positional was not given.
+    pub fn default(mut self, value: &str) -> Arg {
+        self.default = Some(value.to_string());
+        self
+    }
+}
+
+/// A command's description: its arguments and, optionally, its subcommands.
+pub struct Command {
+    name: String,
+    about: String,
+    version: String,
+    args: Vec<Arg>,
+    subcommands: Vec<Command>,
+}
+
+impl Command {
+    pub fn new(name: &str) -> Command {
+        Command {
+            name: name.to_string(),
+            about: String::new(),
+            version: String::new(),
+            args: Vec::new(),
+            subcommands: Vec::new(),
+        }
+    }
+
+    pub fn about(mut self, about: &str) -> Command {
+        self.about = about.to_string();
+        self
+    }
+
+    pub fn version(mut self, version: &str) -> Command {
+        self.version = version.to_string();
+        self
+    }
+
+    pub fn arg(mut self, arg: Arg) -> Command {
+        self.args.push(arg);
+        self
+    }
+
+    /// Add a subcommand. A command with subcommands requires one to be chosen, and can't
+    /// also have its own positional arguments.
+    pub fn subcommand(mut self, command: Command) -> Command {
+        self.subcommands.push(command);
+        self
+    }
+
+    /// Parse arguments, excluding the program name. Use [`Command::parse_env`] to read
+    /// `std::env::args()`.
+    pub fn parse(&self, args: &[String]) -> Result<Matches, ParseError> {
+        self.validate()?;
+
+        let mut entries: Vec<Entry> = Vec::new();
+        for _ in 0..self.args.len() {
+            entries.push(Entry {
+                values: Vec::new(),
+                count: 0,
+            });
+        }
+
+        let mut positionals: Vec<usize> = Vec::new();
+        for i in 0..self.args.len() {
+            if self.args[i].kind == ArgKind::Positional {
+                positionals.push(i);
+            }
+        }
+
+        let mut next_positional: usize = 0;
+        let mut after_separator = false;
+        let mut selected: Option<SelectedSubcommand> = None;
+        let mut index: usize = 0;
+
+        while index < args.len() {
+            let token = args[index].as_str();
+
+            if after_separator
+                || token == "-"
+                || !token.starts_with('-')
+                || is_negative_number(token)
+            {
+                if !self.subcommands.is_empty() {
+                    let names = self.subcommand_names();
+                    match self.find_subcommand(token) {
+                        Some(sub_index) => {
+                            let rest = &args[index + 1..];
+                            let matches = self.subcommands[sub_index].parse(rest)?;
+                            selected = Some(SelectedSubcommand {
+                                name: token.to_string(),
+                                matches: Box::new(matches),
+                            });
+                            index = args.len();
+                        }
+                        None => {
+                            return Err(ParseError::new(
+                                ErrorKind::UnknownSubcommand,
+                                format!(
+                                    "unknown subcommand '{token}' (expected one of: {names})"
+                                ),
+                            ));
+                        }
+                    }
+                } else {
+                    self.add_positional(
+                        token,
+                        &positionals,
+                        &mut next_positional,
+                        &mut entries,
+                    )?;
+                    index += 1;
+                }
+                continue;
+            }
+
+            if token == "--" {
+                after_separator = true;
+                index += 1;
+                continue;
+            }
+
+            if token.starts_with("--") {
+                let body = &token[2..];
+                let mut name_part = body;
+                let mut attached: Option<&str> = None;
+                if let Some(position) = body.find('=') {
+                    name_part = &body[..position];
+                    attached = Some(&body[position + 1..]);
+                }
+
+                if name_part == "help" && !self.has_long_arg("help") {
+                    return Err(ParseError::new(ErrorKind::Help, self.render_help()));
+                }
+                if name_part == "version"
+                    && !self.version.is_empty()
+                    && !self.has_long_arg("version")
+                {
+                    return Err(ParseError::new(ErrorKind::Version, self.render_version()));
+                }
+
+                let arg_index = match self.find_long(name_part) {
+                    Some(found) => found,
+                    None => {
+                        return Err(ParseError::new(
+                            ErrorKind::UnknownOption,
+                            format!("unknown option '--{name_part}'"),
+                        ));
+                    }
+                };
+
+                if self.args[arg_index].kind == ArgKind::Flag {
+                    if attached.is_some() {
+                        return Err(ParseError::new(
+                            ErrorKind::UnexpectedValue,
+                            format!(
+                                "option '{}' does not take a value",
+                                self.option_label(arg_index)
+                            ),
+                        ));
+                    }
+                    entries[arg_index].count += 1;
+                    index += 1;
+                    continue;
+                }
+
+                let value: String;
+                if let Some(text) = attached {
+                    value = text.to_string();
+                } else {
+                    if index + 1 >= args.len() {
+                        return Err(missing_value(self.option_label(arg_index)));
+                    }
+                    let next = args[index + 1].as_str();
+                    if looks_like_option(next) {
+                        return Err(missing_value(self.option_label(arg_index)));
+                    }
+                    value = next.to_string();
+                    index += 1;
+                }
+                store_value(
+                    &mut entries[arg_index],
+                    value,
+                    self.args[arg_index].multiple,
+                );
+                index += 1;
+                continue;
+            }
+
+            // A group of short options, e.g. `-abc` or `-ovalue`.
+            let bytes = token.as_bytes();
+            let mut position: usize = 1;
+            while position < bytes.len() {
+                let ch = bytes[position] as char;
+                if ch == 'h' && !self.has_short_arg('h') {
+                    return Err(ParseError::new(ErrorKind::Help, self.render_help()));
+                }
+                if ch == 'V' && !self.version.is_empty() && !self.has_short_arg('V') {
+                    return Err(ParseError::new(ErrorKind::Version, self.render_version()));
+                }
+                let arg_index = match self.find_short(ch) {
+                    Some(found) => found,
+                    None => {
+                        return Err(ParseError::new(
+                            ErrorKind::UnknownOption,
+                            format!("unknown option '-{ch}'"),
+                        ));
+                    }
+                };
+                if self.args[arg_index].kind == ArgKind::Flag {
+                    entries[arg_index].count += 1;
+                    position += 1;
+                    continue;
+                }
+
+                let value: String;
+                if position + 1 < bytes.len() {
+                    let rest = &token[position + 1..];
+                    if let Some(stripped) = rest.strip_prefix('=') {
+                        value = stripped.to_string();
+                    } else {
+                        value = rest.to_string();
+                    }
+                } else {
+                    if index + 1 >= args.len() {
+                        return Err(missing_value(self.option_label(arg_index)));
+                    }
+                    let next = args[index + 1].as_str();
+                    if looks_like_option(next) {
+                        return Err(missing_value(self.option_label(arg_index)));
+                    }
+                    value = next.to_string();
+                    index += 1;
+                }
+                store_value(
+                    &mut entries[arg_index],
+                    value,
+                    self.args[arg_index].multiple,
+                );
+                break;
+            }
+            index += 1;
+        }
+
+        if !self.subcommands.is_empty() && selected.is_none() {
+            return Err(ParseError::new(
+                ErrorKind::MissingArgument,
+                format!(
+                    "missing subcommand (expected one of: {})",
+                    self.subcommand_names()
+                ),
+            ));
+        }
+
+        for i in 0..self.args.len() {
+            if entries[i].count == 0 && self.args[i].kind != ArgKind::Flag {
+                if let Some(default) = &self.args[i].default {
+                    entries[i].values.push(default.clone());
+                }
+            }
+        }
+
+        for i in 0..self.args.len() {
+            let arg = &self.args[i];
+            if !arg.required {
+                continue;
+            }
+            if arg.kind == ArgKind::Flag {
+                if entries[i].count == 0 {
+                    return Err(ParseError::new(
+                        ErrorKind::MissingArgument,
+                        format!(
+                            "missing required option '{}'",
+                            self.option_label(i)
+                        ),
+                    ));
+                }
+            } else if entries[i].values.is_empty() {
+                if arg.kind == ArgKind::Positional {
+                    return Err(ParseError::new(
+                        ErrorKind::MissingArgument,
+                        format!("missing required argument '{}'", arg.name),
+                    ));
+                }
+                return Err(ParseError::new(
+                    ErrorKind::MissingArgument,
+                    format!("missing required option '{}'", self.option_label(i)),
+                ));
+            }
+        }
+
+        let mut matched_entries: Vec<MatchEntry> = Vec::new();
+        for i in 0..self.args.len() {
+            matched_entries.push(MatchEntry {
+                name: self.args[i].name.to_string(),
+                values: entries[i].values.clone(),
+                count: entries[i].count,
+            });
+        }
+
+        Ok(Matches {
+            entries: matched_entries,
+            subcommand: selected,
+        })
+    }
+
+    /// Parse `std::env::args()`, skipping the program name.
+    pub fn parse_env(&self) -> Result<Matches, ParseError> {
+        let mut iterator = env::args();
+        let _program = iterator.next();
+        let mut args: Vec<String> = Vec::new();
+        while let Some(argument) = iterator.next() {
+            args.push(argument);
+        }
+        self.parse(&args)
+    }
+
+    /// Parse a slice of string literals, handy for tests and examples.
+    pub fn parse_strs(&self, args: &[&str]) -> Result<Matches, ParseError> {
+        let mut owned: Vec<String> = Vec::new();
+        for argument in args {
+            owned.push(argument.to_string());
+        }
+        self.parse(&owned)
+    }
+
+    /// The one-line usage text.
+    pub fn render_usage(&self) -> String {
+        let mut usage = String::new();
+        usage.push_str(self.name.as_str());
+        usage.push_str(" [OPTIONS]");
+        if !self.subcommands.is_empty() {
+            usage.push_str(" <command>");
+            return usage;
+        }
+        for arg in &self.args {
+            if arg.kind != ArgKind::Positional {
+                continue;
+            }
+            usage.push(' ');
+            if arg.required {
+                usage.push('<');
+                usage.push_str(arg.name.as_str());
+                usage.push('>');
+            } else {
+                usage.push('[');
+                usage.push_str(arg.name.as_str());
+                usage.push(']');
+            }
+            if arg.multiple {
+                usage.push_str("...");
+            }
+        }
+        usage
+    }
+
+    /// The full help text printed by `--help` and `-h`.
+    pub fn render_help(&self) -> String {
+        let mut out = String::new();
+        out.push_str(self.name.as_str());
+        if !self.version.is_empty() {
+            out.push(' ');
+            out.push_str(self.version.as_str());
+        }
+        out.push('\n');
+        if !self.about.is_empty() {
+            out.push_str(self.about.as_str());
+            out.push_str("\n\n");
+        }
+        out.push_str("Usage: ");
+        out.push_str(self.render_usage().as_str());
+        out.push('\n');
+
+        if !self.subcommands.is_empty() {
+            out.push_str("\nCommands:\n");
+            let mut width: usize = 0;
+            for subcommand in &self.subcommands {
+                if subcommand.name.len() > width {
+                    width = subcommand.name.len();
+                }
+            }
+            for subcommand in &self.subcommands {
+                out.push_str("  ");
+                out.push_str(subcommand.name.as_str());
+                if !subcommand.about.is_empty() {
+                    let padding = width - subcommand.name.len();
+                    for _ in 0..padding {
+                        out.push(' ');
+                    }
+                    out.push_str("  ");
+                    out.push_str(subcommand.about.as_str());
+                }
+                out.push('\n');
+            }
+        }
+
+        let mut has_positionals = false;
+        for arg in &self.args {
+            if arg.kind == ArgKind::Positional {
+                has_positionals = true;
+            }
+        }
+        if has_positionals {
+            out.push_str("\nArguments:\n");
+            let mut width: usize = 0;
+            for arg in &self.args {
+                if arg.kind == ArgKind::Positional && arg.name.len() > width {
+                    width = arg.name.len();
+                }
+            }
+            for arg in &self.args {
+                if arg.kind != ArgKind::Positional {
+                    continue;
+                }
+                out.push_str("  ");
+                out.push_str(arg.name.as_str());
+                let text = arg_help_text(arg);
+                if !text.is_empty() {
+                    for _ in arg.name.len()..width {
+                        out.push(' ');
+                    }
+                    out.push_str("  ");
+                    out.push_str(text.as_str());
+                }
+                out.push('\n');
+            }
+        }
+
+        out.push_str("\nOptions:\n");
+        // The sections end each line with a newline; the final one is removed below.
+        let help_label = self.builtin_help_label();
+        let version_label = self.builtin_version_label();
+        let mut width: usize = 0;
+        for arg in &self.args {
+            if arg.kind != ArgKind::Positional {
+                let label = self.option_display(arg);
+                if label.len() > width {
+                    width = label.len();
+                }
+            }
+        }
+        if let Some(label) = &help_label {
+            if label.len() > width {
+                width = label.len();
+            }
+        }
+        if let Some(label) = &version_label {
+            if label.len() > width {
+                width = label.len();
+            }
+        }
+        for arg in &self.args {
+            if arg.kind == ArgKind::Positional {
+                continue;
+            }
+            let label = self.option_display(arg);
+            out.push_str("  ");
+            out.push_str(label.as_str());
+            let text = arg_help_text(arg);
+            if !text.is_empty() {
+                for _ in label.len()..width {
+                    out.push(' ');
+                }
+                out.push_str("  ");
+                out.push_str(text.as_str());
+            }
+            out.push('\n');
+        }
+        if let Some(label) = &help_label {
+            out.push_str("  ");
+            out.push_str(label.as_str());
+            for _ in label.len()..width {
+                out.push(' ');
+            }
+            out.push_str("  Print help\n");
+        }
+        if let Some(label) = &version_label {
+            out.push_str("  ");
+            out.push_str(label.as_str());
+            for _ in label.len()..width {
+                out.push(' ');
+            }
+            out.push_str("  Print version\n");
+        }
+        if out.ends_with('\n') {
+            out.pop();
+        }
+        out
+    }
+
+    /// The text printed by `--version` and `-V`.
+    pub fn render_version(&self) -> String {
+        if self.version.is_empty() {
+            self.name.to_string()
+        } else {
+            format!("{} {}", self.name, self.version)
+        }
+    }
+
+    fn validate(&self) -> Result<(), ParseError> {
+        if self.name.is_empty() {
+            return Err(definition_error("command name cannot be empty"));
+        }
+        let mut has_positional = false;
+        for i in 0..self.args.len() {
+            let arg = &self.args[i];
+            if arg.name.is_empty() {
+                return Err(definition_error("argument name cannot be empty"));
+            }
+            if arg.kind == ArgKind::Positional {
+                has_positional = true;
+                if arg.short.is_some() || arg.long.is_some() {
+                    return Err(definition_error(format!(
+                        "positional argument '{}' cannot have a short or long name",
+                        arg.name
+                    )));
+                }
+            } else if arg.short.is_none() && arg.long.is_none() {
+                return Err(definition_error(format!(
+                    "argument '{}' needs a short or long name",
+                    arg.name
+                )));
+            }
+            if let Some(c) = arg.short {
+                if !c.is_ascii_alphabetic() {
+                    return Err(definition_error(format!(
+                        "short name for '{}' must be an ASCII letter",
+                        arg.name
+                    )));
+                }
+            }
+            if let Some(long) = &arg.long {
+                if long.is_empty() || long.starts_with('-') || long.contains('=') {
+                    return Err(definition_error(format!(
+                        "invalid long name for '{}'",
+                        arg.name
+                    )));
+                }
+            }
+            for j in 0..i {
+                let previous = &self.args[j];
+                if previous.name == arg.name {
+                    return Err(definition_error(format!(
+                        "duplicate argument name '{}'",
+                        arg.name
+                    )));
+                }
+                if let (Some(a), Some(b)) = (previous.short, arg.short) {
+                    if a == b {
+                        return Err(definition_error(format!(
+                            "duplicate short name '-{a}'"
+                        )));
+                    }
+                }
+                if let (Some(a), Some(b)) = (&previous.long, &arg.long) {
+                    if a == b {
+                        return Err(definition_error(format!(
+                            "duplicate long name '--{a}'"
+                        )));
+                    }
+                }
+            }
+        }
+
+        let mut seen_optional = false;
+        for i in 0..self.args.len() {
+            let arg = &self.args[i];
+            if arg.kind != ArgKind::Positional {
+                continue;
+            }
+            if seen_optional && arg.required {
+                return Err(definition_error(format!(
+                    "required positional '{}' cannot follow an optional one",
+                    arg.name
+                )));
+            }
+            if arg.multiple {
+                for j in (i + 1)..self.args.len() {
+                    if self.args[j].kind == ArgKind::Positional {
+                        return Err(definition_error(
+                            "a multiple positional must be the last positional",
+                        ));
+                    }
+                }
+            }
+            if !arg.required || arg.multiple {
+                seen_optional = true;
+            }
+        }
+
+        if !self.subcommands.is_empty() && has_positional {
+            return Err(definition_error(
+                "a command with subcommands cannot have positional arguments",
+            ));
+        }
+        for i in 0..self.subcommands.len() {
+            let subcommand = &self.subcommands[i];
+            if subcommand.name.is_empty() {
+                return Err(definition_error("subcommand name cannot be empty"));
+            }
+            for j in 0..i {
+                if self.subcommands[j].name == subcommand.name {
+                    return Err(definition_error(format!(
+                        "duplicate subcommand name '{}'",
+                        subcommand.name
+                    )));
+                }
+            }
+            subcommand.validate()?;
+        }
+        Ok(())
+    }
+
+    fn add_positional(
+        &self,
+        token: &str,
+        positionals: &[usize],
+        next_positional: &mut usize,
+        entries: &mut Vec<Entry>,
+    ) -> Result<(), ParseError> {
+        if *next_positional >= positionals.len() {
+            return Err(ParseError::new(
+                ErrorKind::UnexpectedArgument,
+                format!("unexpected argument '{token}'"),
+            ));
+        }
+        let arg_index = positionals[*next_positional];
+        store_value(
+            &mut entries[arg_index],
+            token.to_string(),
+            self.args[arg_index].multiple,
+        );
+        if !self.args[arg_index].multiple {
+            *next_positional += 1;
+        }
+        Ok(())
+    }
+
+    fn find_long(&self, long: &str) -> Option<usize> {
+        for i in 0..self.args.len() {
+            if let Some(name) = &self.args[i].long {
+                if name.as_str() == long {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_short(&self, short: char) -> Option<usize> {
+        for i in 0..self.args.len() {
+            if let Some(c) = self.args[i].short {
+                if c == short {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_subcommand(&self, name: &str) -> Option<usize> {
+        for i in 0..self.subcommands.len() {
+            if self.subcommands[i].name.as_str() == name {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn has_long_arg(&self, long: &str) -> bool {
+        self.find_long(long).is_some()
+    }
+
+    fn has_short_arg(&self, short: char) -> bool {
+        self.find_short(short).is_some()
+    }
+
+    fn subcommand_names(&self) -> String {
+        let mut names = String::new();
+        for i in 0..self.subcommands.len() {
+            if i > 0 {
+                names.push_str(", ");
+            }
+            names.push_str(self.subcommands[i].name.as_str());
+        }
+        names
+    }
+
+    fn option_label(&self, index: usize) -> String {
+        let arg = &self.args[index];
+        let mut label = String::new();
+        if let Some(c) = arg.short {
+            label.push('-');
+            label.push(c);
+            if arg.long.is_some() {
+                label.push_str(", ");
+            }
+        }
+        if let Some(long) = &arg.long {
+            label.push_str("--");
+            label.push_str(long.as_str());
+        }
+        label
+    }
+
+    fn option_display(&self, arg: &Arg) -> String {
+        let mut label = String::new();
+        if let Some(c) = arg.short {
+            label.push('-');
+            label.push(c);
+            if arg.long.is_some() {
+                label.push_str(", ");
+            }
+        } else {
+            label.push_str("    ");
+        }
+        if let Some(long) = &arg.long {
+            label.push_str("--");
+            label.push_str(long.as_str());
+        }
+        if arg.kind == ArgKind::Option {
+            label.push_str(" <");
+            if arg.value_name.is_empty() {
+                label.push_str(arg.name.as_str());
+            } else {
+                label.push_str(arg.value_name.as_str());
+            }
+            label.push('>');
+        }
+        label
+    }
+
+    fn builtin_help_label(&self) -> Option<String> {
+        let short = !self.has_short_arg('h');
+        let long = !self.has_long_arg("help");
+        if short && long {
+            Some("-h, --help".to_string())
+        } else if long {
+            Some("    --help".to_string())
+        } else if short {
+            Some("-h".to_string())
+        } else {
+            None
+        }
+    }
+
+    fn builtin_version_label(&self) -> Option<String> {
+        if self.version.is_empty() {
+            return None;
+        }
+        let short = !self.has_short_arg('V');
+        let long = !self.has_long_arg("version");
+        if short && long {
+            Some("-V, --version".to_string())
+        } else if long {
+            Some("    --version".to_string())
+        } else if short {
+            Some("-V".to_string())
+        } else {
+            None
+        }
+    }
+}
+
+struct Entry {
+    values: Vec<String>,
+    count: usize,
+}
+
+struct MatchEntry {
+    name: String,
+    values: Vec<String>,
+    count: usize,
+}
+
+struct SelectedSubcommand {
+    name: String,
+    matches: Box<Matches>,
+}
+
+/// The parsed argument values.
+pub struct Matches {
+    entries: Vec<MatchEntry>,
+    subcommand: Option<SelectedSubcommand>,
+}
+
+impl Matches {
+    fn find(&self, name: &str) -> Option<&MatchEntry> {
+        for entry in &self.entries {
+            if entry.name.as_str() == name {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Whether the argument appeared on the command line (defaults do not count).
+    pub fn is_present(&self, name: &str) -> bool {
+        match self.find(name) {
+            Some(entry) => entry.count > 0,
+            None => false,
+        }
+    }
+
+    /// How many times the argument appeared (useful for repeated flags and options).
+    pub fn count(&self, name: &str) -> usize {
+        match self.find(name) {
+            Some(entry) => entry.count,
+            None => 0,
+        }
+    }
+
+    /// Whether a flag was set.
+    pub fn flag(&self, name: &str) -> bool {
+        self.is_present(name)
+    }
+
+    /// The first (or only) value of an option or positional, or its default.
+    pub fn value(&self, name: &str) -> Option<&str> {
+        match self.find(name) {
+            Some(entry) => match entry.values.get(0) {
+                Some(value) => Some(value.as_str()),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Every value collected for an option or multiple positional (or its default).
+    pub fn values(&self, name: &str) -> &[String] {
+        match self.find(name) {
+            Some(entry) => entry.values.as_slice(),
+            None => &[],
+        }
+    }
+
+    /// Parse the argument's value as any [`FromStr`] type.
+    pub fn value_as<T: FromStr>(&self, name: &str) -> Result<Option<T>, ParseError>
+    where
+        T::Err: fmt::Display,
+    {
+        match self.value(name) {
+            None => Ok(None),
+            Some(text) => match text.parse::<T>() {
+                Ok(value) => Ok(Some(value)),
+                Err(error) => Err(ParseError::new(
+                    ErrorKind::InvalidValue,
+                    format!("invalid value '{text}' for '{name}': {error}"),
+                )),
+            },
+        }
+    }
+
+    /// The selected subcommand's name and its parsed matches.
+    pub fn subcommand(&self) -> Option<(&str, &Matches)> {
+        match &self.subcommand {
+            Some(selected) => Some((selected.name.as_str(), selected.matches.as_ref())),
+            None => None,
+        }
+    }
+
+    /// The selected subcommand's name.
+    pub fn subcommand_name(&self) -> Option<&str> {
+        match &self.subcommand {
+            Some(selected) => Some(selected.name.as_str()),
+            None => None,
+        }
+    }
+}
+
+/// What kind of problem a [`ParseError`] describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    UnknownOption,
+    MissingValue,
+    UnexpectedValue,
+    MissingArgument,
+    UnexpectedArgument,
+    InvalidValue,
+    UnknownSubcommand,
+    Definition,
+    Help,
+    Version,
+}
+
+/// A parse failure, or a request for help/version text.
+///
+/// `--help` and `--version` are returned as errors of kind [`ErrorKind::Help`] and
+/// [`ErrorKind::Version`] so the library never exits the process itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    kind: ErrorKind,
+    message: String,
+}
+
+impl ParseError {
+    fn new(kind: ErrorKind, message: String) -> ParseError {
+        ParseError { kind, message }
+    }
+
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    pub fn message(&self) -> &str {
+        self.message.as_str()
+    }
+
+    pub fn is_help(&self) -> bool {
+        self.kind == ErrorKind::Help
+    }
+
+    pub fn is_version(&self) -> bool {
+        self.kind == ErrorKind::Version
+    }
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message.as_str())
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+fn definition_error<M: AsStr>(message: M) -> ParseError {
+    ParseError::new(ErrorKind::Definition, AsStr::as_ref(&message).to_string())
+}
+
+fn missing_value(label: String) -> ParseError {
+    ParseError::new(
+        ErrorKind::MissingValue,
+        format!("option '{label}' requires a value"),
+    )
+}
+
+fn store_value(entry: &mut Entry, value: String, multiple: bool) {
+    if !multiple {
+        entry.values.clear();
+    }
+    entry.values.push(value);
+    entry.count += 1;
+}
+
+fn is_negative_number(argument: &str) -> bool {
+    let bytes = argument.as_bytes();
+    bytes.len() >= 2 && bytes[0] == b'-' && bytes[1] >= b'0' && bytes[1] <= b'9'
+}
+
+fn looks_like_option(argument: &str) -> bool {
+    argument.starts_with('-') && argument != "-" && !is_negative_number(argument)
+}
+
+fn arg_help_text(arg: &Arg) -> String {
+    let mut text = arg.help.to_string();
+    if arg.kind != ArgKind::Flag {
+        if let Some(default) = &arg.default {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str("(default: ");
+            text.push_str(default.as_str());
+            text.push(')');
+        }
+    }
+    if arg.multiple {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str("[multiple]");
+    }
+    text
+}

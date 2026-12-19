@@ -1,0 +1,79 @@
+// Copyright 2026 Nitin Bansal
+// SPDX-License-Identifier: MIT
+
+//! A tiny example CLI built with the `rattle_args` library.
+
+#![dialect(Rust)]
+
+use rattle_args::{Arg, Command};
+
+fn main() {
+    let command = Command::new("greet")
+        .about("Print a friendly greeting.")
+        .version("0.1.0")
+        .arg(Arg::flag("verbose").short('v').help("Show parsed details"))
+        .arg(
+            Arg::option("name")
+                .short('n')
+                .value_name("NAME")
+                .default("world")
+                .help("Who to greet"),
+        )
+        .arg(
+            Arg::option("repeat")
+                .short('r')
+                .value_name("COUNT")
+                .default("1")
+                .help("How many times"),
+        )
+        .arg(
+            Arg::option("tag")
+                .short('t')
+                .value_name("TAG")
+                .multiple()
+                .help("Add a tag (repeatable)"),
+        )
+        .arg(
+            Arg::positional("files")
+                .multiple()
+                .help("Optional files to mention"),
+        );
+
+    let matches = match command.parse_env() {
+        Ok(matches) => matches,
+        Err(error) => {
+            if error.is_help() || error.is_version() {
+                println!("{error}");
+            } else {
+                eprintln!("error: {error}");
+            }
+            return;
+        }
+    };
+
+    let name = match matches.value("name") {
+        Some(value) => value,
+        None => "world",
+    };
+    let repeat: usize = match matches.value_as::<usize>("repeat") {
+        Ok(Some(value)) => value,
+        Ok(None) => 1,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return;
+        }
+    };
+
+    for _ in 0..repeat {
+        print!("Hello, {name}!");
+        for tag in matches.values("tag") {
+            print!(" [{tag}]");
+        }
+        println!();
+    }
+
+    if matches.flag("verbose") {
+        println!("verbose count: {}", matches.count("verbose"));
+        println!("files: {:?}", matches.values("files"));
+    }
+}

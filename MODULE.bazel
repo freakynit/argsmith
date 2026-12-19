@@ -1,0 +1,10 @@
+# Copyright 2026 Nitin Bansal
+# SPDX-License-Identifier: MIT
+
+"""A small command-line argument parser library written in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle",
+)

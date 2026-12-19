@@ -1,0 +1,311 @@
+// Copyright 2026 Nitin Bansal
+// SPDX-License-Identifier: MIT
+
+//! Functional smoke tests for the `rattle_args` library.
+
+#![dialect(Rust)]
+
+use rattle_args::{Arg, Command, ErrorKind, Matches, ParseError};
+
+fn expect_ok(result: Result<Matches, ParseError>) -> Matches {
+    match result {
+        Ok(matches) => matches,
+        Err(error) => panic!("unexpected error: {error}"),
+    }
+}
+
+fn expect_error(result: Result<Matches, ParseError>) -> ParseError {
+    match result {
+        Ok(_) => panic!("expected a parse error"),
+        Err(error) => error,
+    }
+}
+
+fn base_command() -> Command {
+    Command::new("prog")
+        .arg(Arg::flag("verbose").short('v').help("Verbose"))
+        .arg(
+            Arg::option("output")
+                .short('o')
+                .value_name("FILE")
+                .help("Output file"),
+        )
+        .arg(
+            Arg::option("tag")
+                .short('t')
+                .value_name("TAG")
+                .multiple()
+                .help("Tag"),
+        )
+        .arg(
+            Arg::option("count")
+                .short('c')
+                .value_name("N")
+                .default("10")
+                .help("Count"),
+        )
+        .arg(Arg::positional("input").required().help("Input"))
+        .arg(Arg::positional("rest").multiple().help("Rest"))
+}
+
+fn test_basic() {
+    let command = base_command();
+    let matches = expect_ok(command.parse_strs(&[
+        "-v",
+        "--output=out.txt",
+        "-t",
+        "a",
+        "--tag",
+        "b",
+        "in.txt",
+        "x",
+        "y",
+    ]));
+    assert!(matches.flag("verbose"));
+    assert_eq!(matches.count("verbose"), 1);
+    assert_eq!(matches.value("output"), Some("out.txt"));
+    assert!(matches.is_present("output"));
+    assert_eq!(matches.values("output").len(), 1);
+    assert_eq!(matches.values("tag").len(), 2);
+    assert_eq!(matches.values("tag")[0], "a");
+    assert_eq!(matches.values("tag")[1], "b");
+    assert_eq!(matches.count("tag"), 2);
+    assert_eq!(matches.value("input"), Some("in.txt"));
+    assert_eq!(matches.values("rest").len(), 2);
+    assert_eq!(matches.value("rest"), Some("x"));
+    assert_eq!(matches.value("count"), Some("10"));
+    assert!(!matches.is_present("count"));
+    assert_eq!(matches.count("count"), 0);
+    assert_eq!(matches.value_as::<u64>("count"), Ok(Some(10)));
+}
+
+fn test_short_forms() {
+    let command = base_command();
+    let matches = expect_ok(command.parse_strs(&["-vvoout.txt", "in.txt"]));
+    assert_eq!(matches.count("verbose"), 2);
+    assert_eq!(matches.value("output"), Some("out.txt"));
+
+    let matches = expect_ok(command.parse_strs(&["-o=other.txt", "in.txt"]));
+    assert_eq!(matches.value("output"), Some("other.txt"));
+
+    let matches = expect_ok(command.parse_strs(&["-o", "third.txt", "in.txt"]));
+    assert_eq!(matches.value("output"), Some("third.txt"));
+
+    let matches = expect_ok(command.parse_strs(&["-t", "one", "in.txt", "tail"]));
+    assert_eq!(matches.value("tag"), Some("one"));
+}
+
+fn test_last_wins() {
+    let command = base_command();
+    let matches = expect_ok(command.parse_strs(&["-o", "a", "--output", "b", "in.txt"]));
+    assert_eq!(matches.value("output"), Some("b"));
+    assert_eq!(matches.count("output"), 2);
+}
+
+fn test_negative_values() {
+    let command = Command::new("num")
+        .arg(Arg::option("n").short('n'))
+        .arg(Arg::positional("x"));
+    let matches = expect_ok(command.parse_strs(&["-n", "-5", "-6"]));
+    assert_eq!(matches.value_as::<i64>("n"), Ok(Some(-5)));
+    assert_eq!(matches.value("x"), Some("-6"));
+
+    let matches = expect_ok(command.parse_strs(&["--n=-7"]));
+    assert_eq!(matches.value_as::<i64>("n"), Ok(Some(-7)));
+}
+
+fn test_separator_and_dash() {
+    let command = Command::new("args")
+        .arg(Arg::positional("first").required())
+        .arg(Arg::positional("rest").multiple());
+    let matches = expect_ok(command.parse_strs(&["--", "--help", "-x"]));
+    assert_eq!(matches.value("first"), Some("--help"));
+    assert_eq!(matches.value("rest"), Some("-x"));
+
+    let cat = Command::new("cat").arg(Arg::positional("file").required());
+    let matches = expect_ok(cat.parse_strs(&["-"]));
+    assert_eq!(matches.value("file"), Some("-"));
+}
+
+fn test_errors() {
+    let command = base_command();
+    assert_eq!(
+        expect_error(command.parse_strs(&[])).kind(),
+        ErrorKind::MissingArgument
+    );
+    assert_eq!(
+        expect_error(command.parse_strs(&["--output"])).kind(),
+        ErrorKind::MissingValue
+    );
+    assert_eq!(
+        expect_error(command.parse_strs(&["--output", "--verbose", "in.txt"])).kind(),
+        ErrorKind::MissingValue
+    );
+    assert_eq!(
+        expect_error(command.parse_strs(&["--verbose=1", "in.txt"])).kind(),
+        ErrorKind::UnexpectedValue
+    );
+    assert_eq!(
+        expect_error(command.parse_strs(&["--bogus", "in.txt"])).kind(),
+        ErrorKind::UnknownOption
+    );
+    assert_eq!(
+        expect_error(command.parse_strs(&["-z", "in.txt"])).kind(),
+        ErrorKind::UnknownOption
+    );
+
+    let required_option = Command::new("need").arg(Arg::option("config").required());
+    assert_eq!(
+        expect_error(required_option.parse_strs(&[])).kind(),
+        ErrorKind::MissingArgument
+    );
+
+    let one_positional = Command::new("one").arg(Arg::positional("input"));
+    assert_eq!(
+        expect_error(one_positional.parse_strs(&["a", "b"])).kind(),
+        ErrorKind::UnexpectedArgument
+    );
+
+    let matches = expect_ok(command.parse_strs(&["--count", "abc", "in.txt"]));
+    let bad_number = match matches.value_as::<usize>("count") {
+        Err(error) => error,
+        Ok(_) => panic!("expected invalid value"),
+    };
+    assert_eq!(bad_number.kind(), ErrorKind::InvalidValue);
+    assert!(bad_number.message().contains("abc"));
+
+    assert_eq!(
+        matches.value_as::<usize>("missing"),
+        Ok(None::<usize>)
+    );
+}
+
+fn test_definition_errors() {
+    let duplicate = Command::new("bad")
+        .arg(Arg::flag("a").short('x'))
+        .arg(Arg::flag("b").short('x'));
+    assert_eq!(
+        expect_error(duplicate.parse_strs(&[])).kind(),
+        ErrorKind::Definition
+    );
+
+    let bad_order = Command::new("bad")
+        .arg(Arg::positional("a"))
+        .arg(Arg::positional("b").required());
+    assert_eq!(
+        expect_error(bad_order.parse_strs(&[])).kind(),
+        ErrorKind::Definition
+    );
+
+    let bad_multiple = Command::new("bad")
+        .arg(Arg::positional("a").multiple())
+        .arg(Arg::positional("b"));
+    assert_eq!(
+        expect_error(bad_multiple.parse_strs(&[])).kind(),
+        ErrorKind::Definition
+    );
+}
+
+fn test_help_and_version() {
+    let command = base_command().version("1.2.3");
+    let help = expect_error(command.parse_strs(&["--help"]));
+    assert!(help.is_help());
+    assert_eq!(help.kind(), ErrorKind::Help);
+    assert!(help.message().contains("Usage: prog [OPTIONS] <input> [rest]..."));
+    assert!(help.message().contains("Arguments:"));
+    assert!(help.message().contains("Options:"));
+    assert!(help.message().contains("-o, --output <FILE>"));
+    assert!(help.message().contains("(default: 10)"));
+    assert!(help.message().contains("-h, --help"));
+    assert!(help.message().contains("-V, --version"));
+
+    let help_short = expect_error(command.parse_strs(&["-h"]));
+    assert_eq!(help_short.message(), help.message());
+
+    let grouped_help = expect_error(command.parse_strs(&["-vh"]));
+    assert!(grouped_help.is_help());
+
+    let version = expect_error(command.parse_strs(&["--version"]));
+    assert!(version.is_version());
+    assert_eq!(version.kind(), ErrorKind::Version);
+    assert_eq!(version.message(), "prog 1.2.3");
+
+    let version_short = expect_error(command.parse_strs(&["-V"]));
+    assert_eq!(version_short.message(), "prog 1.2.3");
+
+    let plain = Command::new("plain");
+    assert_eq!(plain.render_usage(), "plain [OPTIONS]");
+    let plain_help = expect_error(plain.parse_strs(&["--help"]));
+    assert!(plain_help.message().contains("Usage: plain [OPTIONS]"));
+    assert!(!plain_help.message().contains("--version"));
+}
+
+fn test_long_override() {
+    let command = Command::new("x").arg(Arg::flag("dry_run").long("dry-run"));
+    let matches = expect_ok(command.parse_strs(&["--dry-run"]));
+    assert!(matches.flag("dry_run"));
+}
+
+fn test_subcommands() {
+    let tool = Command::new("tool")
+        .about("Tool")
+        .version("2.0")
+        .arg(Arg::flag("verbose").short('v').help("Verbose"))
+        .subcommand(
+            Command::new("add")
+                .about("Add an item")
+                .arg(Arg::flag("force").short('f').help("Force"))
+                .arg(Arg::positional("name").required().help("Name")),
+        )
+        .subcommand(Command::new("list").about("List items"));
+
+    let matches = expect_ok(tool.parse_strs(&["--verbose", "add", "-f", "x"]));
+    assert!(matches.flag("verbose"));
+    assert_eq!(matches.subcommand_name(), Some("add"));
+    match matches.subcommand() {
+        Some((name, sub)) => {
+            assert_eq!(name, "add");
+            assert!(sub.flag("force"));
+            assert_eq!(sub.value("name"), Some("x"));
+        }
+        None => panic!("missing subcommand"),
+    }
+
+    let matches = expect_ok(tool.parse_strs(&["list"]));
+    assert_eq!(matches.subcommand_name(), Some("list"));
+    match matches.subcommand() {
+        Some((_, sub)) => assert_eq!(sub.values("name").len(), 0),
+        None => panic!("missing subcommand"),
+    }
+
+    let missing = expect_error(tool.parse_strs(&[]));
+    assert_eq!(missing.kind(), ErrorKind::MissingArgument);
+    assert!(missing.message().contains("add, list"));
+
+    let unknown = expect_error(tool.parse_strs(&["bogus"]));
+    assert_eq!(unknown.kind(), ErrorKind::UnknownSubcommand);
+    assert!(unknown.message().contains("bogus"));
+
+    let sub_help = expect_error(tool.parse_strs(&["add", "--help"]));
+    assert!(sub_help.is_help());
+    assert!(sub_help.message().contains("Usage: add [OPTIONS] <name>"));
+
+    let main_help = expect_error(tool.parse_strs(&["--help"]));
+    assert!(main_help.message().contains("Usage: tool [OPTIONS] <command>"));
+    assert!(main_help.message().contains("Commands:"));
+    assert!(main_help.message().contains("Add an item"));
+}
+
+fn main() {
+    test_basic();
+    test_short_forms();
+    test_last_wins();
+    test_negative_values();
+    test_separator_and_dash();
+    test_errors();
+    test_definition_errors();
+    test_help_and_version();
+    test_long_override();
+    test_subcommands();
+    println!("all smoke tests passed");
+}
