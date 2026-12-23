@@ -166,7 +166,7 @@ impl Command {
     }
 
     /// Parse arguments, excluding the program name. Use [`Command::parse_env`] to read
-    /// `std::env::args()`.
+    /// the process arguments.
     pub fn parse(&self, args: &[String]) -> Result<Matches, ParseError> {
         self.validate()?;
 
@@ -421,13 +421,22 @@ impl Command {
         })
     }
 
-    /// Parse `std::env::args()`, skipping the program name.
+    /// Parse the process arguments, skipping the program name.
+    /// Returns [`ErrorKind::InvalidValue`] if an argument is not valid UTF-8.
     pub fn parse_env(&self) -> Result<Matches, ParseError> {
         let mut iterator = env::args();
-        let _program = iterator.next();
+        let _program = iterator.next_bytes();
         let mut args: Vec<String> = Vec::new();
-        while let Some(argument) = iterator.next() {
-            args.push(argument);
+        while let Some(bytes) = iterator.next_bytes() {
+            match String::from_utf8(bytes.to_vec()) {
+                Ok(argument) => args.push(argument),
+                Err(_) => {
+                    return Err(ParseError::new(
+                        ErrorKind::InvalidValue,
+                        format!("argument {} is not valid UTF-8", args.len() + 1),
+                    ));
+                }
+            }
         }
         self.parse(&args)
     }

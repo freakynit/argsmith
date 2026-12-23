@@ -80,8 +80,10 @@ fn main() {
 }
 ```
 
-`Command::parse(&[String])` parses arguments **without** the program name; `parse_env()` reads
-`std::env::args()` and skips the program name; `parse_strs(&[&str])` is a test-friendly wrapper.
+`Command::parse(&[String])` parses arguments **without** the program name.
+`parse_env()` skips the program name and returns `ErrorKind::InvalidValue` if an argument
+is not valid UTF-8. The first argument after the program name is numbered 1.
+`parse_strs(&[&str])` is a test-friendly wrapper.
 
 ## API
 
@@ -164,6 +166,7 @@ cd rattle-args
 bazel build //:rattle_args
 bazel run //:smoke
 bazel run //:demo -- --help
+sh tests/parse_env.sh bazel-bin/demo
 ```
 
 ## License
