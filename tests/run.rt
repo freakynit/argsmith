@@ -1,11 +1,11 @@
 // Copyright 2026 Nitin Bansal
 // SPDX-License-Identifier: MIT
 
-//! Functional smoke tests for the `rattle_args` library.
+//! Functional smoke tests for the `argsmith` library.
 
 #![dialect(Rust)]
 
-use rattle_args::{Arg, Command, ErrorKind, Matches, ParseError};
+use argsmith::{Arg, Command, ErrorKind, Matches, ParseError};
 
 fn expect_ok(result: Result<Matches, ParseError>) -> Matches {
     match result {

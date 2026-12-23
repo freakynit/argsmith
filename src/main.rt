@@ -1,11 +1,11 @@
 // Copyright 2026 Nitin Bansal
 // SPDX-License-Identifier: MIT
 
-//! A tiny example CLI built with the `rattle_args` library.
+//! A tiny example CLI built with the `argsmith` library.
 
 #![dialect(Rust)]
 
-use rattle_args::{Arg, Command};
+use argsmith::{Arg, Command};
 
 fn main() {
     let command = Command::new("greet")

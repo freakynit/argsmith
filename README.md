@@ -1,6 +1,6 @@
-# rattle-args
+# argsmith
 
-A small command-line argument parser library for Rattle (crate `rattle_args`).
+A small command-line argument parser library for Rattle (crate `argsmith`).
 
 It is written in Rattle's Rust dialect (`#![dialect(Rust)]`), so Rattle proves its memory safety
 but there are no functional contracts or proofs.
@@ -26,7 +26,7 @@ validation, and global options after a subcommand.
 ```rattle
 #![dialect(Rust)]
 
-use rattle_args::{Arg, Command};
+use argsmith::{Arg, Command};
 
 fn main() {
     let command = Command::new("greet")
@@ -162,8 +162,8 @@ This repository is a Bazel module that expects a Rattle checkout at `../rattle` 
 `rattle/build/rattle`:
 
 ```sh
-cd rattle-args
-bazel build //:rattle_args
+cd argsmith
+bazel build //:argsmith
 bazel run //:smoke
 bazel run //:demo -- --help
 sh tests/parse_env.sh bazel-bin/demo
