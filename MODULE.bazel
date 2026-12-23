@@ -3,6 +3,11 @@
 
 """A small command-line argument parser library written in Rattle."""
 
+module(
+    name = "rattle-args",
+    version = "0.1.0",
+)
+
 bazel_dep(name = "rattle")
 local_path_override(
     module_name = "rattle",
